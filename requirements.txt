@@ -11,3 +11,4 @@ qrcode>=8,<9
 pydantic>=2,<3
 email-validator>=2.2,<3
 google-auth[requests]>=2.40,<3
+alembic>=1.13,<2

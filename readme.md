@@ -37,7 +37,7 @@ python -c "import secrets; print('JWT_SECRET_KEY='+secrets.token_hex(32)); print
 docker compose up --build --wait
 ```
 
-Open [localhost:8000/dashboard](http://localhost:8000/dashboard). Compose starts PostgreSQL 17, Redis 7 and the FastAPI container. The container applies migrations before starting Uvicorn. Run `docker compose down` to stop the stack while preserving the database volume. Keep `.env` private and reuse its values on restarts.
+Open [localhost:8000/dashboard](http://localhost:8000/dashboard). Compose starts PostgreSQL 17, Redis 7, FastAPI and a daily backup service. The container applies migrations before starting Uvicorn. Run `docker compose down` to stop the stack while preserving the database volume. Keep `.env` private and reuse its values on restarts.
 
 ### Configuration
 
@@ -46,7 +46,8 @@ Open [localhost:8000/dashboard](http://localhost:8000/dashboard). Compose starts
 | `JWT_SECRET_KEY` | Private random signing key shared by API instances |
 | `POSTGRES_PASSWORD` | Local Compose database password, use random hex |
 | `DATABASE_URL` | PostgreSQL connection for the API, supplied by Compose or the host |
-| `REDIS_URL` | Redis-compatible connection for caching and rate limits |
+| `REDIS_URL` | Redis-compatible connection for rate limiting |
+| `RAW_CLICK_RETENTION_DAYS` | Maintenance only. Default `0` keeps all raw events. Use `90` for a 90-day window. |
 | `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | Access token lifetime, defaults to 30 minutes |
 | `GOOGLE_CLIENT_ID` | Optional public web client ID for a custom origin |
 
@@ -73,16 +74,53 @@ Use the interactive [OpenAPI documentation](https://vkurl.onrender.com/docs) for
 | `GET /api/analytics/{code}`, `GET /api/analytics/{code}/advanced` | Click summaries and time series |
 | `GET /api/export.csv` | Filter by `q`, `state` and `days` |
 | `GET /{code}` | Public 302 redirect, 404 for missing or paused links, 410 for expired links |
-| `GET /health` | API, database and cache checks |
+| `GET /health` | API, database and Redis checks |
+
+For pagination, request `GET /api/urls?limit=10`. Pass the `X-Next-Cursor` response header unchanged as `cursor` on the next page. Stop when the header is absent. Restart from the first page if the account, search or filter changes. Counts describe the whole filtered set. Existing clients can still use `offset` separately.
+
+## Database upgrades and recovery
+
+Run `python -m app.migrate` or `python -m alembic upgrade head` with the target `DATABASE_URL`. Compose runs this on API startup. Revision 0001 creates or adopts the existing v2 schema. Revision 0002 backfills daily totals from stored UTC events, creates paging and cleanup indexes and installs the click trigger. The initial backfill holds write locks on links and events. **Take a backup before upgrading an existing database and schedule the first rollout during low traffic.** The Compose backup service starts after the API is healthy.
+
+Check the applied revision with `python -m alembic current`. To roll back application code, leave the expanded schema in place. Downgrading to 0001 is blocked if raw events no longer reconstruct the daily totals.
+
+### Backups and retention
+
+Compose runs [maintenance.sh](ops/maintenance.sh) on startup and every 24 hours. It writes a private PostgreSQL custom archive to the separate `backups` volume, reads it through `pg_restore` and rotates matching archives after 14 days. A failed dump or archive check stops the job before rotation and pruning. Check `docker compose logs maintenance` for errors. Keep encrypted off-host copies for disaster recovery. Deleting Compose volumes also deletes the local backups.
+
+Set `RAW_CLICK_RETENTION_DAYS=90` in `.env` and recreate the maintenance service to prune raw events older than the UTC cutoff after successful backups. Values below 30 days are rejected except for `0`, which disables pruning. The job deletes up to 5,000 rows per transaction, preserves the cutoff day and keeps daily and lifetime totals. Deleting a link still removes its analytics. Archives can contain data that has since been pruned.
+
+On a hosted database, schedule `sh ops/maintenance.sh once` daily on a private worker with a persistent `BACKUP_DIR`, matching PostgreSQL client tools and libpq environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGSSLMODE` and credentials). Use a dedicated backup directory per database. The Render web services do not run Compose jobs.
+
+For a restore drill with local Compose, use a **new, empty** database and a trusted archive. The example creates `restore_check` and leaves the source database untouched.
+
+```sh
+docker compose exec -T maintenance sh /maintenance.sh once
+docker compose exec -T db createdb -U postgres restore_check &&
+docker compose exec -T maintenance sh -ec '
+  latest=$(ls -t /backups/vkurl-*.dump | head -1)
+  pg_restore --single-transaction --no-owner --no-acl -d restore_check "$latest"
+  psql -X -d restore_check -c "SELECT version_num FROM alembic_version"
+  psql -X -d restore_check -c "SELECT count(*), sum(clicks) FROM daily_clicks"
+'
+```
+
+Verify account, link and click counts against the backup snapshot before using a restored database.
 
 ## Deployment and tests
 
 The live stack uses Render, Neon PostgreSQL and Render Key Value. See [render.yaml](render.yaml) for service definitions. The deployment branch is `codex/linkly-deployment`. Allow extra time for the first request after an idle period.
 
-PostgreSQL checks link state, increments counters atomically and records timestamped click events. Redis caches destinations for up to five minutes. The API checks cached values against PostgreSQL before redirecting. Per-IP limits allow five shortening requests per minute and 15 per minute per authentication endpoint. Redis outages can disable rate limiting.
+PostgreSQL checks link state, returns the destination and updates the lifetime count, raw events and daily total in a single redirect transaction. Dashboard trends, analytics and CSV export read daily counts. Public redirects use PostgreSQL directly, with no Redis lookup or write. Per-IP limits allow five shortening requests per minute and 15 per minute per authentication endpoint. Redis outages can disable rate limiting.
 
 [GitHub Actions](.github/workflows/test.yml) runs pytest, JavaScript syntax checks, the Docker stack and Chromium tests. It also checks PostgreSQL readiness and Redis command activity. Google identity tests simulate token verification so CI needs no personal Google account.
 
 For local tests, install `pip install -r requirements-dev.txt playwright` and `python -m playwright install chromium`. Point `TEST_DATABASE_URL` at a **disposable PostgreSQL database** named `url_shortener_test` before running `python -m pytest -q`. With the local stack running, `python e2e/browser.py` creates a unique account, exercises link management and removes the sample link. Set `LINKLY_SCREENSHOTS` to an existing output directory to capture desktop and mobile views.
+
+### Redirect concurrency checks
+
+Run `python -m pytest -q tests/test_api.py -k concurrent --durations=10` against the disposable test database. Each case sends 64 redirects with 1, 16 or 32 workers. The tests reject Redis access and verify the destination, lifetime count, raw events and daily totals.
+
+For local HTTP measurements, create a disposable link in the local dashboard and run `python -m app.benchmark CODE https://example.org/ --workers 32 --requests 768` using its code and exact destination. This increments the link's counters. The benchmark only contacts the local server and never follows redirects.
 
 [License](LICENSE)

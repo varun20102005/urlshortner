@@ -1,4 +1,4 @@
-from app.cache import set_cache
+from app.cache import redis_client
 
 def test_management(auth_client):
     c = auth_client
@@ -9,7 +9,7 @@ def test_management(auth_client):
     path = "/api/urls/my-link"
     assert b"<svg" in c.get(path+"/qr").content
     assert c.patch(path,json={"url":"https://new.example.org/"}).is_success
-    set_cache("url:my-link",data["url"])
+    redis_client.set("url:my-link", data["url"])
     for i in range(2):
         assert c.get("/my-link",follow_redirects=False).headers["location"] == "https://new.example.org/"
     assert c.patch(path,json={"enabled":False}).is_success
@@ -20,7 +20,7 @@ def test_management(auth_client):
     assert c.patch(path,json={"enabled":True}).is_success
     assert c.get("/my-link",follow_redirects=False).status_code == 302
     assert c.delete(path).is_success
-    set_cache("url:my-link",data["url"])
+    redis_client.set("url:my-link", data["url"])
     assert c.get("/my-link",follow_redirects=False).status_code == 404
 
 

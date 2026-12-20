@@ -34,5 +34,22 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+  maintenance:
+    image: postgres:17
+    depends_on:
+      api: {condition: service_healthy}
+    environment:
+      PGHOST: db
+      PGUSER: postgres
+      PGDATABASE: linkly
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set a random hex password}
+      BACKUP_DIR: /backups
+      RAW_CLICK_RETENTION_DAYS: ${RAW_CLICK_RETENTION_DAYS:-0}
+    volumes:
+      - backups:/backups
+      - ./ops/maintenance.sh:/maintenance.sh:ro
+    entrypoint: ["/bin/sh", "/maintenance.sh", "daily"]
+    restart: on-failure:3
 volumes:
+  backups:
   data:

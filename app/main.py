@@ -12,10 +12,10 @@ from fastapi.security import OAuth2PasswordRequestForm
 
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy import update, text, func
+from sqlalchemy import select, text, func
 
 from app.database import get_db
-from app.models import URL, ClickEvent, User
+from app.models import URL, DailyClick, User
 from app.schemas import (
     URLCreate,
     URLResponse,
@@ -28,8 +28,8 @@ from app.schemas import (
     UserResponse,
     TokenResponse,
 )
-from app.utils import encode_base62, utc_naive
-from app.cache import get_cache, set_cache, delete_cache, redis_client
+from app.utils import encode_base62
+from app.cache import redis_client
 from app.logger import logger
 from app.rate_limit import check_rate_limit
 from app.auth import (
@@ -41,7 +41,7 @@ from app.auth import (
 
 app = FastAPI(
     title="vkurl API",
-    description="URL shortener with analytics, caching and rate limiting.",
+    description="URL shortener with analytics and rate limiting.",
     version="2.0.0"
 )
 
@@ -54,14 +54,6 @@ from app.schemas import normalize_email
 app.include_router(google_router)
 app.include_router(router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-
-
-# -------------------------
-# TIME HELPER
-# -------------------------
-
-def utc_naive_now():
-    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 # -------------------------
@@ -259,20 +251,26 @@ def list_urls(
     response: Response,
     q: str = "",
     state: LinkState = "all",
+    cursor: int | None = Query(None, gt=0, le=2**63 - 1),
     offset: int = Query(0, ge=0),
     limit: int = Query(25, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
 
+    if cursor is not None and offset:
+        raise HTTPException(422, "Use a cursor or an offset, not both")
+
     account = db.query(URL).filter(URL.user_id == current_user.id)
-    total, clicks = account.with_entities(func.count(URL.id), func.sum(URL.click_count)).one()
     searched = matching(account, q)
-    count, paused, expired = searched.with_entities(
-        func.count(URL.id),
+    count, clicks, paused, expired = searched.with_entities(
+        func.count(URL.id), func.sum(URL.click_count),
         func.count(URL.id).filter(~URL.enabled),
         func.count(URL.id).filter(URL.enabled, URL.expires_at <= func.now()),
     ).one()
+    total = count
+    if q.strip():
+        total, clicks = account.with_entities(func.count(URL.id), func.sum(URL.click_count)).one()
     counts = {"all": count, "active": count - paused - expired, "paused": paused, "expired": expired}
     for key, value in counts.items():
         response.headers["X-Count-" + key] = str(value)
@@ -280,20 +278,25 @@ def list_urls(
     response.headers["X-Account-Links"] = str(total)
     response.headers["X-Account-Clicks"] = str(clicks or 0)
     response.headers["X-Matching-Links"] = str(counts[state])
-    records = results.order_by(URL.id.desc()).offset(offset).limit(limit).all()
+    if cursor is not None:
+        results = results.filter(URL.id < cursor)
+    results = results.order_by(URL.id.desc())
+    if offset:  # Compatibility with existing clients.
+        results = results.offset(offset)
+    records = results.limit(limit + 1).all()
+    if len(records) > limit:
+        records.pop()
+        response.headers["X-Next-Cursor"] = str(records[-1].id)
 
-    # One grouped query for the current page, including zero-click days.
     start = datetime.now(timezone.utc).date() - timedelta(days=6)
     week = {url.id: [0] * 7 for url in records}
     if records:
-        day = func.date(ClickEvent.clicked_at)
-        rows = db.query(ClickEvent.url_id, day, func.count(ClickEvent.id)).filter(
-            ClickEvent.url_id.in_(list(week)),
-            ClickEvent.clicked_at >= start,
-            ClickEvent.clicked_at < start + timedelta(days=7),
-        ).group_by(ClickEvent.url_id, day)
-        for link_id, date, clicks_today in rows:
-            week[link_id][(date - start).days] = clicks_today
+        rows = db.query(DailyClick).filter(
+            DailyClick.url_id.in_(list(week)),
+            DailyClick.click_date.between(start, start + timedelta(days=6)),
+        )
+        for row in rows:
+            week[row.url_id][(row.click_date - start).days] = row.clicks
 
     return [
         URLDashboardItem(enabled=url.enabled, week=week[url.id],
@@ -400,40 +403,32 @@ def shorten_url(
 # REDIRECT WITH CLICK TRACKING
 # -------------------------
 
+# The event trigger updates the UTC daily total in the same transaction.
+RECORD_REDIRECT = text("""
+    WITH clicked AS (
+        UPDATE urls
+        SET click_count = click_count + 1
+        WHERE short_code = :code AND enabled
+          AND (expires_at IS NULL OR expires_at > clock_timestamp())
+        RETURNING id, original_url
+    ), logged AS (
+        INSERT INTO click_events (url_id, clicked_at)
+        SELECT id, clock_timestamp() AT TIME ZONE 'UTC' FROM clicked
+    )
+    SELECT original_url FROM clicked
+""")
+
+
 @app.get("/{short_code}")
-def redirect_url(
-    short_code: str,
-    db: Session = Depends(get_db)
-):
-
-    cache_key = f"url:{short_code}"
-    now = utc_naive_now()
-
-    cached = get_cache(cache_key)
-    # Guard the write against stale cache entries and concurrent changes.
-    query = update(URL).where(
-        URL.short_code == short_code, URL.enabled,
-        (URL.expires_at == None) | (URL.expires_at > datetime.now(timezone.utc))
-    ).values(click_count=URL.click_count + 1)
-    hit = None
-    if cached:
-        hit = db.scalar(query.where(URL.original_url == cached).returning(URL.id))
-    if hit:
-        destination = cached
-    else:
-        row = db.execute(query.returning(URL.id, URL.original_url, URL.expires_at)).first()
-        if not row:
-            delete_cache(cache_key)
-            record = db.query(URL).filter_by(short_code=short_code).first()
-            if not record or not record.enabled:
+def redirect_url(short_code: str, db: Session = Depends(get_db)):
+    with db.begin():
+        destination = db.scalar(RECORD_REDIRECT, {"code": short_code})
+        if destination is None:
+            enabled = db.scalar(select(URL.enabled).where(URL.short_code == short_code))
+            if not enabled:
                 raise HTTPException(404, "Short URL not found")
             raise HTTPException(410, "This short URL has expired")
-        hit, destination, expiry = row
-        ttl = min(300, int((utc_naive(expiry)-now).total_seconds())) if expiry else 300
-        if ttl > 0:
-            set_cache(cache_key, destination, expiry=ttl)
-    db.add(ClickEvent(url_id=hit, clicked_at=now))
-    db.commit()
+
     return RedirectResponse(destination, status_code=302)
 
 
@@ -530,29 +525,11 @@ def get_advanced_analytics(
 
     start_date = today - timedelta(days=29)
 
-    start_datetime = datetime.combine(
-        start_date,
-        datetime.min.time()
+    click_rows = db.query(DailyClick.click_date, DailyClick.clicks).filter(
+        DailyClick.url_id == record.id,
+        DailyClick.click_date.between(start_date, today),
     )
-
-    click_rows = (
-        db.query(
-            func.date(ClickEvent.clicked_at).label("click_date"),
-            func.count(ClickEvent.id).label("clicks")
-        )
-        .filter(
-            ClickEvent.url_id == record.id,
-            ClickEvent.clicked_at >= start_datetime
-        )
-        .group_by(func.date(ClickEvent.clicked_at))
-        .order_by(func.date(ClickEvent.clicked_at))
-        .all()
-    )
-
-    clicks_by_date = {
-        str(row.click_date): row.clicks
-        for row in click_rows
-    }
+    clicks_by_date = dict(click_rows.all())
 
     daily_clicks = []
 
@@ -563,10 +540,7 @@ def get_advanced_analytics(
         daily_clicks.append(
             DailyClickItem(
                 date=date_value.isoformat(),
-                clicks=clicks_by_date.get(
-                    date_value.isoformat(),
-                    0
-                )
+                clicks=clicks_by_date.get(date_value, 0)
             )
         )
 
@@ -601,8 +575,6 @@ def delete_url(
             status_code=404,
             detail="Short URL not found"
         )
-
-    delete_cache(f"url:{short_code}")
 
     db.delete(record)
     db.commit()

@@ -8,6 +8,7 @@ const TOKEN_KEY = "linkly_access_token";
 
 let allUrls = [];
 let matchingCount = 0, requestVersion = 0;
+let pageCursors = [null], nextCursor = null;
 let isRegisterMode = false;
 let currentDailyClicks = [];
 
@@ -81,7 +82,7 @@ for (const [value, label] of Object.entries({all:"All links",active:"Active",pau
     button.append(document.createElement("span"));
     button.onclick = () => {
         state = value;
-        pageIndex = 0;
+        pageCursors = [null];
         loadUrls();
     };
     stateBar.append(button);
@@ -156,7 +157,7 @@ function clearToken() {
     setOptions(false);
     state = "all";
     allUrls = [];
-    pageIndex = 0;
+    pageCursors = [null];
     currentDailyClicks = [];
     searchInput.value = "";
     urlInput.form.reset();
@@ -537,7 +538,7 @@ form.addEventListener("submit", async (e) => {
         urlInput.form.reset();
         state = "all";
         setOptions(false);
-        pageIndex = 0;
+        pageCursors = [null];
         searchInput.value = "";
 
         await loadUrls();
@@ -575,7 +576,10 @@ async function loadUrls() {
 
     try {
 
-        const params = new URLSearchParams({offset: pageIndex * 10, limit: 10, state, q: searchInput.value.trim()});
+        pager.replaceChildren();
+        const params = new URLSearchParams({limit: 10, state, q: searchInput.value.trim()});
+        const cursor = pageCursors.at(-1);
+        if (cursor) params.set("cursor", cursor);
         const response = await apiFetch("/api/urls?" + params);
 
         if (!response.ok) {
@@ -589,8 +593,9 @@ async function loadUrls() {
             button.querySelector("span").textContent = response.headers.get("X-Count-" + button.dataset.state);
         }
         matchingCount = Number(response.headers.get("X-Matching-Links"));
-        if (!items.length && pageIndex > 0) {
-            pageIndex = Math.max(0, Math.ceil(matchingCount / 10) - 1);
+        nextCursor = response.headers.get("X-Next-Cursor");
+        if (!items.length && pageCursors.length > 1) {
+            pageCursors.pop();
             return loadUrls();
         }
         totalLinksElement.textContent = response.headers.get("X-Account-Links");
@@ -653,17 +658,20 @@ function renderUrls(urls) {
 
     urlsTable.innerHTML = "";
 
-    const pages = Math.ceil(matchingCount / 10);
-    pageIndex = Math.min(pageIndex,pages - 1);
+    const pages = Math.max(pageCursors.length, Math.ceil(matchingCount / 10));
     pager.textContent = "";
     for (const [label,step] of [["Previous",-1],["Next",1]]) {
         const button = document.createElement("button");
         button.textContent = label;
-        button.disabled = pageIndex + step < 0 || pageIndex + step >= pages;
-        button.onclick = () => {pageIndex += step;loadUrls();};
+        button.disabled = step < 0 ? pageCursors.length === 1 : !nextCursor;
+        button.onclick = () => {
+            if (step < 0) pageCursors.pop();
+            else pageCursors.push(nextCursor);
+            loadUrls();
+        };
         pager.append(button);
     }
-    pager.prepend("Page " + (pageIndex+1) + " of " + pages + " ");
+    pager.prepend("Page " + pageCursors.length + " of " + pages + " ");
     pager.append(exportButton);
     filteredUrls.forEach(url => {
 
@@ -1209,7 +1217,7 @@ function attachActionListeners() {
 if (searchInput) {
 
     searchInput.addEventListener("input", () => {
-        pageIndex = 0;
+        pageCursors = [null];
         loadUrls();
 
     });
@@ -1382,7 +1390,6 @@ if (getToken()) {
 
 setAuthMode(false);
 
-let pageIndex = 0;
 const pager = document.createElement("div");
 pager.className = "options";
 urlsTable.closest("table").after(pager);
