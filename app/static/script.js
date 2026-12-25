@@ -544,7 +544,7 @@ form.addEventListener("submit", async (e) => {
     } finally {
 
         shortenBtn.disabled = false;
-        shortenBtn.innerHTML = 'Shorten <span>â†’</span>';
+        shortenBtn.innerHTML = 'Shorten <span>→</span>';
     }
 });
 
@@ -748,7 +748,7 @@ function renderUrls(urls) {
         tools.className = "tools";
         const menu = document.createElement("details");
         const summary = document.createElement("summary");
-        summary.textContent = "â€¢â€¢â€¢";
+        summary.textContent = "•••";
         summary.setAttribute("aria-label","Actions for " + url.short_code);
         const list = document.createElement("div");
         list.className = "menu";
@@ -779,7 +779,7 @@ function renderUrls(urls) {
             if (action === "QR") {
                 const qr = btn.cloneNode(true);
                 qr.className = "qr-download";
-                qr.textContent = "â†“ QR";
+                qr.textContent = "↓ QR";
                 qr.onclick = btn.onclick;
                 tools.prepend(qr);
             }
@@ -856,7 +856,7 @@ function renderClickChart(urls) {
         option.value = url.short_code;
 
         option.textContent =
-            `${url.short_code} â€” ${url.total_clicks ?? 0} clicks`;
+            `${url.short_code} — ${url.total_clicks ?? 0} clicks`;
 
         analyticsSelect.appendChild(option);
     });
@@ -1093,7 +1093,7 @@ function updateDailyChart() {
     dateLabels.style.padding = "10px 5px";
 
     dateLabels.textContent =
-        `${filteredClicks[0].date} â€” ${filteredClicks[filteredClicks.length - 1].date}`;
+        `${filteredClicks[0].date} — ${filteredClicks[filteredClicks.length - 1].date}`;
 
     dailyAnalytics.appendChild(dateLabels);
 }

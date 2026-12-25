@@ -23,7 +23,7 @@ See [implementation notes](IMPLEMENTATION_SUMMARY.md) for failure handling, reco
 ## Using vkurl
 
 1. Choose **Continue with Google** or register with an email address and password. If the same email already has a password account, enter your existing **vkurl password** to link Google.
-2. Paste an HTTP or HTTPS destination. Leave the alias blank for a random ten-character Base62 code or choose 3â€“20 letters, digits, underscores or hyphens starting with a letter or digit. Optionally set a future expiry.
+2. Paste an HTTP or HTTPS destination. Leave the alias blank for a random ten-character Base62 code or choose 3–20 letters, digits, underscores or hyphens starting with a letter or digit. Optionally set a future expiry.
 3. Copy the link or download an SVG from **QR codes**. Editing the destination keeps the printed code useful. Pause and resume a link, or delete it permanently.
 4. Search by destination or code, filter by active, paused or expired status, and page through results. Refresh the dashboard to see counts and seven-day trends.
 5. Open **Analytics** for daily clicks over 7, 14 or 30 days. CSV export includes all matching links across pages, with zero-click days included. Dates use UTC. Counts measure redirects, so repeated visits count separately.
