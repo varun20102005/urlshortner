@@ -1,108 +1,48 @@
-
-import time
-import statistics
+"""Run a bounded redirect benchmark against the local API without following links."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from math import ceil
+import re
+from statistics import median
+from time import perf_counter
 
 import requests
-import redis
 
 
-BASE_URL = "http://127.0.0.1:8000"
-SHORT_CODE = input("Enter your short code: ")
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("code", help="Existing code on the disposable local server")
+    parser.add_argument("destination", help="Exact expected Location header")
+    parser.add_argument("--workers", type=int, default=16)
+    parser.add_argument("--requests", type=int, default=256)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,20}", args.code):
+        parser.error("Invalid short code")
+    if not 1 <= args.workers <= 64 or not args.workers <= args.requests <= 10000:
+        parser.error("Use 1–64 workers and between one request per worker and 10000 requests")
 
-redis_client = redis.Redis(
-    host="localhost",
-    port=6379,
-    decode_responses=True
-)
+    def run(worker):
+        times = []
+        with requests.Session() as client:
+            client.trust_env = False
+            for _ in range(worker, args.requests, args.workers):
+                start = perf_counter()
+                response = client.get(
+                    f"http://127.0.0.1:8000/{args.code}", allow_redirects=False, timeout=15
+                )
+                times.append((perf_counter() - start) * 1000)
+                if response.status_code != 302 or response.headers.get("Location") != args.destination:
+                    raise RuntimeError("Expected a 302 redirect to the specified destination")
+        return times
 
-url = f"{BASE_URL}/{SHORT_CODE}"
-cache_key = f"url:{SHORT_CODE}"
-
-ITERATIONS = 30
-
-
-def benchmark_cache_hits():
-    times = []
-
-    # Warm the cache first
-    requests.get(url, allow_redirects=False)
-
-    for _ in range(ITERATIONS):
-        start = time.perf_counter()
-
-        response = requests.get(
-            url,
-            allow_redirects=False
-        )
-
-        end = time.perf_counter()
-
-        if response.status_code != 302:
-            raise RuntimeError(
-                f"Unexpected status: {response.status_code}"
-            )
-
-        times.append((end - start) * 1000)
-
-    return times
+    start = perf_counter()
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        samples = [t for batch in pool.map(run, range(args.workers)) for t in batch]
+    elapsed = perf_counter() - start
+    samples.sort()
+    print(f"{len(samples)} redirects, {len(samples)/elapsed:.1f} requests/s, "
+          f"median {median(samples):.1f} ms, p95 {samples[ceil(len(samples)*0.95)-1]:.1f} ms")
 
 
-def benchmark_cache_misses():
-    times = []
-
-    for _ in range(ITERATIONS):
-        # Clear the cache before every request
-        redis_client.delete(cache_key)
-
-        start = time.perf_counter()
-
-        response = requests.get(
-            url,
-            allow_redirects=False
-        )
-
-        end = time.perf_counter()
-
-        if response.status_code != 302:
-            raise RuntimeError(
-                f"Unexpected status: {response.status_code}"
-            )
-
-        times.append((end - start) * 1000)
-
-    return times
-
-
-def display_results(name, times):
-    print(f"\n{name}")
-    print("-" * 35)
-    print(f"Average: {statistics.mean(times):.2f} ms")
-    print(f"Median:  {statistics.median(times):.2f} ms")
-    print(f"Minimum: {min(times):.2f} ms")
-    print(f"Maximum: {max(times):.2f} ms")
-
-
-hit_times = benchmark_cache_hits()
-miss_times = benchmark_cache_misses()
-
-display_results("CACHE HIT", hit_times)
-display_results("CACHE MISS", miss_times)
-
-hit_avg = statistics.mean(hit_times)
-miss_avg = statistics.mean(miss_times)
-
-if miss_avg > 0:
-    improvement = ((miss_avg - hit_avg) / miss_avg) * 100
-
-    print("\nPerformance comparison")
-    print("-" * 35)
-    print(f"Cache hit average:  {hit_avg:.2f} ms")
-    print(f"Cache miss average: {miss_avg:.2f} ms")
-    print(f"Difference:         {improvement:.2f}%")
-
-    if improvement > 0:
-        print("Cache hits were faster in this test.")
-    elif improvement < 0:
-        print("Cache hits were slower in this test.")
-    else:
-        print("Both averages were equal.")
+if __name__ == "__main__":
+    main()

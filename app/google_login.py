@@ -7,7 +7,7 @@ from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2 import id_token
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
-from app.auth import create_access_token, verify_password
+from app.auth import require_dashboard, set_session, create_access_token, verify_password
 from app.database import get_db
 from app.models import User
 from app.rate_limit import check_rate_limit
@@ -79,3 +79,8 @@ def google_login(data: GoogleLogin, request: Request, response: Response, db=Dep
     response.delete_cookie(COOKIE, path="/api/auth/google")
     response.headers["Cache-Control"] = "no-store"
     return TokenResponse(access_token=create_access_token(user.id), token_type="bearer")
+
+
+@google_router.post("/session", dependencies=[Depends(require_dashboard)])
+def google_session(request: Request, response: Response, token: TokenResponse = Depends(google_login)):
+    return set_session(request, response, token.access_token)

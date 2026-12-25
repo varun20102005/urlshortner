@@ -13,6 +13,9 @@ services:
       retries: 20
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-data:/data
     healthcheck:
       test: ["CMD","redis-cli","ping"]
       interval: 3s
@@ -24,6 +27,7 @@ services:
     environment:
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set a random JWT key}
       DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD}@db/linkly
+      CLICK_MODE: ${CLICK_MODE:-sync}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       REDIS_URL: redis://redis:6379/0
     depends_on:
@@ -34,5 +38,41 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+  click-worker:
+    profiles: ["batch"]
+    build: .
+    command: ["python", "-m", "app.click_worker"]
+    depends_on:
+      api: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD:?Set a random hex password}@db:5432/linkly
+    restart: unless-stopped
+  stream-worker:
+    profiles: ["streams"]
+    build: .
+    command: ["python", "-m", "app.streams"]
+    depends_on:
+      api: {condition: service_healthy}
+    environment:
+      DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD:?Set a random hex password}@db:5432/linkly
+      REDIS_URL: redis://redis:6379/0
+    restart: unless-stopped
+  maintenance:
+    build: ./ops
+    depends_on:
+      api: {condition: service_healthy}
+    environment:
+      PGHOST: db
+      PGUSER: postgres
+      PGDATABASE: linkly
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set a random hex password}
+      BACKUP_DIR: /backups
+      VERIFY_RESTORE: "1"
+      RAW_CLICK_RETENTION_DAYS: ${RAW_CLICK_RETENTION_DAYS:-0}
+    volumes:
+      - backups:/backups
+    restart: on-failure:3
 volumes:
+  redis-data:
   data:
+  backups:

@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from jose import JWTError, jwt
 from pwdlib import PasswordHash
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Request, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 
 from sqlalchemy.orm import Session
@@ -26,7 +26,7 @@ if not JWT_SECRET_KEY:
 password_hash = PasswordHash.recommended()
 
 oauth2_scheme = OAuth2PasswordBearer(
-    tokenUrl="/api/auth/login"
+    tokenUrl="/api/auth/login", auto_error=False
 )
 
 
@@ -63,7 +63,8 @@ def create_access_token(user_id: int) -> str:
 
 
 def get_current_user(
-    token: str = Depends(oauth2_scheme),
+    request: Request,
+    token: str | None = Depends(oauth2_scheme),
     db: Session = Depends(get_db)
 ) -> User:
 
@@ -72,6 +73,12 @@ def get_current_user(
         detail="Invalid or expired token",
         headers={"WWW-Authenticate": "Bearer"}
     )
+
+    if not token:
+        token = request.cookies.get("linkly_session")
+        if not token:
+            raise credentials_exception
+        require_dashboard(request)
 
     try:
         payload = jwt.decode(
@@ -98,3 +105,18 @@ def get_current_user(
         raise credentials_exception
 
     return user
+
+
+def require_dashboard(request: Request):
+    # The dashboard is same-origin. Cross-origin forms cannot set this header.
+    if request.headers.get("X-Linkly-Dashboard") != "1" or request.headers.get("sec-fetch-site") == "cross-site":
+        raise HTTPException(403, "Dashboard request required")
+
+
+def set_session(request: Request, response, token: str):
+    secure = request.url.scheme == "https" or request.url.hostname not in {"localhost", "127.0.0.1", "::1"}
+    response.set_cookie("linkly_session", token, httponly=True,
+                        secure=secure, samesite="strict", path="/api",
+                        max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60)
+    response.headers["Cache-Control"] = "no-store"
+    return {"authenticated": True}

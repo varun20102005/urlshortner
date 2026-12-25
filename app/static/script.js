@@ -8,6 +8,7 @@ const TOKEN_KEY = "linkly_access_token";
 
 let allUrls = [];
 let matchingCount = 0, requestVersion = 0;
+let pageCursors = [null], nextCursor = null;
 let isRegisterMode = false;
 let currentDailyClicks = [];
 
@@ -81,7 +82,7 @@ for (const [value, label] of Object.entries({all:"All links",active:"Active",pau
     button.append(document.createElement("span"));
     button.onclick = () => {
         state = value;
-        pageIndex = 0;
+        pageCursors = [null];
         loadUrls();
     };
     stateBar.append(button);
@@ -125,7 +126,7 @@ function showTrend(cell, url) {
     const total = values.reduce((a,b) => a+b,0);
     const button = document.createElement("button");
     button.className = "trend";
-    button.title = total + " clicks in 7 days · View analytics for " + url.short_code;
+    button.title = total + " clicks in 7 days Â· View analytics for " + url.short_code;
     button.setAttribute("aria-label",button.title);
     button.innerHTML = '<svg viewBox="0 0 88 30"><polygon points="2,28 ' + coords + ' 86,28" fill="currentColor" opacity=".08"/><polyline points="' + coords + '" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>';
     button.onclick = () => {
@@ -142,21 +143,13 @@ function showTrend(cell, url) {
 // AUTH HELPERS
 // ============================================
 
-function getToken() {
-    return localStorage.getItem(TOKEN_KEY);
-}
-
-function saveToken(token) {
-    localStorage.setItem(TOKEN_KEY, token);
-}
-
 function clearToken() {
     localStorage.removeItem(TOKEN_KEY);
     requestVersion++;
     setOptions(false);
     state = "all";
     allUrls = [];
-    pageIndex = 0;
+    pageCursors = [null];
     currentDailyClicks = [];
     searchInput.value = "";
     urlInput.form.reset();
@@ -353,9 +346,10 @@ authForm.addEventListener("submit", async (e) => {
         loginData.append("username", email);
         loginData.append("password", password);
 
-        const loginResponse = await fetch("/api/auth/login", {
+        const loginResponse = await fetch("/api/auth/session", {
             method: "POST",
             headers: {
+                "X-Linkly-Dashboard": "1",
                 "Content-Type": "application/x-www-form-urlencoded"
             },
             body: loginData
@@ -373,7 +367,7 @@ authForm.addEventListener("submit", async (e) => {
             );
         }
 
-        saveToken(loginResult.access_token);
+
 
         authPassword.value = "";
 
@@ -400,15 +394,9 @@ authForm.addEventListener("submit", async (e) => {
 
 async function apiFetch(url, options = {}) {
 
-    const token = getToken();
-
-    if (!token) {
-        throw new Error("Please login first.");
-    }
-
     const headers = {
         ...(options.headers || {}),
-        "Authorization": `Bearer ${token}`
+        "X-Linkly-Dashboard": "1"
     };
 
     const response = await fetch(url, {
@@ -421,7 +409,7 @@ async function apiFetch(url, options = {}) {
         clearToken();
 
         showAuthPanel(
-            "Session expired. Please login again."
+            "Please sign in to continue."
         );
 
         throw new Error("Session expired.");
@@ -475,7 +463,14 @@ async function initializeDashboard() {
 // LOGOUT
 // ============================================
 
-logoutBtn.addEventListener("click", () => {
+logoutBtn.addEventListener("click", async () => {
+    try {
+        const result = await apiFetch("/api/auth/session", {method: "DELETE"});
+        if (!result.ok) throw new Error("Logout failed");
+    } catch {
+        window.alert("Could not confirm logout. Please retry.");
+        return;
+    }
 
     clearToken();
 
@@ -537,7 +532,7 @@ form.addEventListener("submit", async (e) => {
         urlInput.form.reset();
         state = "all";
         setOptions(false);
-        pageIndex = 0;
+        pageCursors = [null];
         searchInput.value = "";
 
         await loadUrls();
@@ -549,7 +544,7 @@ form.addEventListener("submit", async (e) => {
     } finally {
 
         shortenBtn.disabled = false;
-        shortenBtn.innerHTML = 'Shorten <span>→</span>';
+        shortenBtn.innerHTML = 'Shorten <span>â†’</span>';
     }
 });
 
@@ -575,7 +570,10 @@ async function loadUrls() {
 
     try {
 
-        const params = new URLSearchParams({offset: pageIndex * 10, limit: 10, state, q: searchInput.value.trim()});
+        pager.replaceChildren();
+        const params = new URLSearchParams({limit: 10, state, q: searchInput.value.trim()});
+        const cursor = pageCursors.at(-1);
+        if (cursor) params.set("cursor", cursor);
         const response = await apiFetch("/api/urls?" + params);
 
         if (!response.ok) {
@@ -589,8 +587,9 @@ async function loadUrls() {
             button.querySelector("span").textContent = response.headers.get("X-Count-" + button.dataset.state);
         }
         matchingCount = Number(response.headers.get("X-Matching-Links"));
-        if (!items.length && pageIndex > 0) {
-            pageIndex = Math.max(0, Math.ceil(matchingCount / 10) - 1);
+        nextCursor = response.headers.get("X-Next-Cursor");
+        if (!items.length && pageCursors.length > 1) {
+            pageCursors.pop();
             return loadUrls();
         }
         totalLinksElement.textContent = response.headers.get("X-Account-Links");
@@ -653,17 +652,20 @@ function renderUrls(urls) {
 
     urlsTable.innerHTML = "";
 
-    const pages = Math.ceil(matchingCount / 10);
-    pageIndex = Math.min(pageIndex,pages - 1);
+    const pages = Math.max(pageCursors.length, Math.ceil(matchingCount / 10));
     pager.textContent = "";
     for (const [label,step] of [["Previous",-1],["Next",1]]) {
         const button = document.createElement("button");
         button.textContent = label;
-        button.disabled = pageIndex + step < 0 || pageIndex + step >= pages;
-        button.onclick = () => {pageIndex += step;loadUrls();};
+        button.disabled = step < 0 ? pageCursors.length === 1 : !nextCursor;
+        button.onclick = () => {
+            if (step < 0) pageCursors.pop();
+            else pageCursors.push(nextCursor);
+            loadUrls();
+        };
         pager.append(button);
     }
-    pager.prepend("Page " + (pageIndex+1) + " of " + pages + " ");
+    pager.prepend("Page " + pageCursors.length + " of " + pages + " ");
     pager.append(exportButton);
     filteredUrls.forEach(url => {
 
@@ -746,7 +748,7 @@ function renderUrls(urls) {
         tools.className = "tools";
         const menu = document.createElement("details");
         const summary = document.createElement("summary");
-        summary.textContent = "•••";
+        summary.textContent = "â€¢â€¢â€¢";
         summary.setAttribute("aria-label","Actions for " + url.short_code);
         const list = document.createElement("div");
         list.className = "menu";
@@ -777,7 +779,7 @@ function renderUrls(urls) {
             if (action === "QR") {
                 const qr = btn.cloneNode(true);
                 qr.className = "qr-download";
-                qr.textContent = "↓ QR";
+                qr.textContent = "â†“ QR";
                 qr.onclick = btn.onclick;
                 tools.prepend(qr);
             }
@@ -854,7 +856,7 @@ function renderClickChart(urls) {
         option.value = url.short_code;
 
         option.textContent =
-            `${url.short_code} — ${url.total_clicks ?? 0} clicks`;
+            `${url.short_code} â€” ${url.total_clicks ?? 0} clicks`;
 
         analyticsSelect.appendChild(option);
     });
@@ -1091,7 +1093,7 @@ function updateDailyChart() {
     dateLabels.style.padding = "10px 5px";
 
     dateLabels.textContent =
-        `${filteredClicks[0].date} — ${filteredClicks[filteredClicks.length - 1].date}`;
+        `${filteredClicks[0].date} â€” ${filteredClicks[filteredClicks.length - 1].date}`;
 
     dailyAnalytics.appendChild(dateLabels);
 }
@@ -1209,7 +1211,7 @@ function attachActionListeners() {
 if (searchInput) {
 
     searchInput.addEventListener("input", () => {
-        pageIndex = 0;
+        pageCursors = [null];
         loadUrls();
 
     });
@@ -1319,8 +1321,8 @@ linkForm.onsubmit = event => {
 
 async function signInGoogle(credential, password) {
     try {
-        const response = await fetch("/api/auth/google", {
-            method: "POST", headers: {"Content-Type":"application/json"},
+        const response = await fetch("/api/auth/google/session", {
+            method: "POST", headers: {"Content-Type":"application/json", "X-Linkly-Dashboard":"1"},
             body: JSON.stringify({credential, password})
         });
         const result = await response.json();
@@ -1335,7 +1337,7 @@ async function signInGoogle(credential, password) {
         if (!response.ok) throw Error(getErrorMessage(result,"Google login failed."));
         resetLinking();
         authForm.reset();
-        saveToken(result.access_token);
+
         await initializeDashboard();
     } catch (error) {
         showAuthMessage(error.message,"error");
@@ -1370,19 +1372,11 @@ async function configureGoogle() {
     }
 }
 
-if (getToken()) {
-
-    initializeDashboard();
-
-} else {
-
-    showAuthPanel();
-
-}
+localStorage.removeItem(TOKEN_KEY);
+initializeDashboard();
 
 setAuthMode(false);
 
-let pageIndex = 0;
 const pager = document.createElement("div");
 pager.className = "options";
 urlsTable.closest("table").after(pager);
@@ -1395,7 +1389,7 @@ function download(blob,name) {
 }
 const exportButton = document.createElement("button");
 function labelExport() {
-    exportButton.textContent = "Export matching links · " + analyticsRange.value + " days UTC";
+    exportButton.textContent = "Export matching links Â· " + analyticsRange.value + " days UTC";
 }
 labelExport();
 analyticsRange.addEventListener("change", labelExport);

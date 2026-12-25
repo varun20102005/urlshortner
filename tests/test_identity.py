@@ -64,3 +64,13 @@ def test_link_requires_password(test_client, identity):
 def test_wrong_nonce(test_client, identity):
     identity["nonce"] = "not-matched"
     assert test_client.post("/api/auth/google",json={"credential":"verified"}).status_code == 401
+
+
+def test_google_dashboard_session(test_client, identity):
+    headers = {"X-Linkly-Dashboard": "1"}
+    result = test_client.post("/api/auth/google/session", headers=headers, json={"credential": "verified"})
+    assert result.json() == {"authenticated": True}
+    assert "httponly" in result.headers["set-cookie"].lower()
+    assert test_client.get("/api/auth/me", headers=headers).json()["email"] == identity["email"]
+    assert test_client.delete("/api/auth/session", headers=headers).is_success
+    assert test_client.get("/api/auth/me", headers=headers).status_code == 401

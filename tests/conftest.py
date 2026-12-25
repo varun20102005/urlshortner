@@ -5,6 +5,7 @@ from sqlalchemy.engine import make_url
 test_url = os.environ["TEST_DATABASE_URL"]
 if make_url(test_url).database != "url_shortener_test":
     raise RuntimeError("Use a disposable url_shortener_test database")
+os.environ["CLICK_MODE"] = "sync"
 os.environ["DATABASE_URL"] = test_url
 os.environ["JWT_SECRET_KEY"] = "test-only-secret"
 import app.cache as cache
@@ -12,11 +13,10 @@ cache.redis_client = fakeredis.FakeRedis(decode_responses=True)
 import pytest
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, delete, text, event
-from sqlalchemy.engine import make_url
+from sqlalchemy import create_engine, delete, event
 from sqlalchemy.orm import sessionmaker
 
-from app.database import DATABASE_URL, Base, get_db
+from app.database import DATABASE_URL, get_db
 from app.main import app
 from app.models import URL, ClickEvent, User
 from app.cache import redis_client
@@ -32,11 +32,9 @@ def set_test_db_utc_timezone(dbapi_connection, _connection_record):
     cursor.close()
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
 
-import app.migrate as migration
+from app.migrate import upgrade
 
-# Ensure the test schema has the ownership column when reusing an older DB.
-with test_engine.begin() as connection:
-    connection.execute(text("ALTER TABLE urls ADD COLUMN IF NOT EXISTS user_id BIGINT"))
+upgrade()
 
 
 def override_get_db():

@@ -60,3 +60,49 @@ def test_status_and_trends(auth_client, test_db):
         assert [row["short_code"] for row in rows] == [item["short_code"]]*7
         assert [int(row["clicks"]) for row in rows] == item["week"]
     assert c.get("/api/urls?state=other").status_code == 422
+
+
+def test_cursor_stays_stable_with_inserts_and_deleted_anchor(auth_client, test_db):
+    owner = test_db.query(User).one()
+    other = User(email="not-owner@example.org")
+    test_db.add(other)
+    test_db.flush()
+    for i in range(8):
+        test_db.add(URL(user_id=other.id if i == 4 else owner.id, short_code=f"key-{i}",
+                        enabled=i != 3, original_url="https://example.org/"))
+    test_db.commit()
+
+    query = "/api/urls?limit=2&q=key-&state=active"
+    page = auth_client.get(query)
+    assert [r["short_code"] for r in page.json()] == ["key-7", "key-6"]
+    assert page.headers["X-Matching-Links"] == "6"
+    cursor = page.headers["X-Next-Cursor"]
+    assert auth_client.delete("/api/urls/key-6").is_success
+    for i in (8, 9):
+        assert auth_client.post("/api/shorten", json={
+            "alias": f"key-{i}", "url": "https://example.org/"
+        }).is_success
+    page = auth_client.get(query + "&cursor=" + cursor)
+    assert [r["short_code"] for r in page.json()] == ["key-5", "key-2"]
+    assert page.headers["X-Matching-Links"] == "7"
+    last = auth_client.get(query + "&cursor=" + page.headers["X-Next-Cursor"])
+    assert [r["short_code"] for r in last.json()] == ["key-1", "key-0"]
+    assert "X-Next-Cursor" not in last.headers
+    for bad in ("0", "-1", "abc", str(2**63), "10&offset=1"):
+        assert auth_client.get(query + "&cursor=" + bad).status_code == 422
+
+
+def test_all_reports_survive_raw_event_retention(auth_client, test_db):
+    result = auth_client.post("/api/shorten", json={"url": "https://example.org/"})
+    code = result.json()["short_code"]
+    assert auth_client.get(f"/{code}", follow_redirects=False).status_code == 302
+    test_db.query(ClickEvent).delete()
+    test_db.commit()
+    item, = auth_client.get("/api/urls").json()
+    assert item["week"] == [0] * 6 + [1]
+    daily = auth_client.get(f"/api/analytics/{code}/advanced").json()
+    assert daily["total_clicks"] == 1
+    assert daily["daily_clicks"][-1]["clicks"] == 1
+    rows = list(csv.DictReader(auth_client.get("/api/export.csv").text.splitlines()))
+    assert len(rows) == 30
+    assert sum(int(row["clicks"]) for row in rows) == 1

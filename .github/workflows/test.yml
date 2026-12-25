@@ -33,7 +33,7 @@ jobs:
           docker compose exec -T db pg_isready -U postgres -d linkly
           docker compose exec -T redis redis-cli ping | grep PONG
           stats=$(docker compose exec -T redis redis-cli INFO commandstats)
-          for op in eval get set del; do
-            grep -E "cmdstat_$op:calls=[1-9]" <<< "$stats"
-          done
+          grep -E "cmdstat_eval:calls=[1-9]" <<< "$stats"
+          docker compose exec -T maintenance python3 /maintenance.py once
           docker compose down
+      - run: python tests/check_live_streams.py
